@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Test cache
+.pytest_cache/
+
+# Artefak model (besar — hasil training lokal, tidak di-commit)
+models/
+
+.agents
+AGENTS.md
+ARCHITECTURE.md
+CLAUDE.md
+PROJECT.md
+output/
+tmp/
