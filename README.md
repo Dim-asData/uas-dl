@@ -4,8 +4,6 @@ Proyek UAS Deep Learning: fine-tuning **IndoBERT** (`indobenchmark/indobert-base
 untuk Question Answering pada artikel berita Kompas, dengan retriever **TF-IDF**
 dan UI **Streamlit**.
 
-Dokumen perencanaan: [PROJECT.md](PROJECT.md), [ARCHITECTURE.md](ARCHITECTURE.md),
-[CLAUDE.md](CLAUDE.md).
 
 ## Setup
 
