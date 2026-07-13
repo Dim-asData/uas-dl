@@ -2,15 +2,20 @@
 
 Responsibility (ARCHITECTURE.md §10): ``train()``, ``validate()``,
 ``save_checkpoint()`` — checkpoint per epoch, early stopping, dan
-penyimpanan model dengan validation loss terbaik ke ``models/best_model/``.
+penyimpanan model dengan F1 terbaik ke ``models/best_model/``.
+
+Pemilihan model terbaik menggunakan F1 (bukan eval_loss) sesuai
+diagnosis: eval_loss dan EM/F1 tidak berkorelasi monoton pada dataset kecil.
 """
 
 import json
 import logging
 import math
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
 import torch
 from datasets import Dataset
 from transformers import (
@@ -18,6 +23,7 @@ from transformers import (
     AutoModelForQuestionAnswering,
     AutoTokenizer,
     EarlyStoppingCallback,
+    EvalPrediction,
     PreTrainedTokenizerFast,
     Trainer,
     TrainingArguments,
@@ -25,6 +31,7 @@ from transformers import (
 
 from config.model import MODEL_NAME, NUM_QA_LABELS
 from config.path import BEST_MODEL_DIR, CHECKPOINTS_DIR, TRAINING_LOG_JSON
+from evaluation.metrics import compute_em_f1, postprocess_qa_predictions
 from config.training import (
     EARLY_STOPPING_PATIENCE,
     EVAL_BATCH_SIZE,
@@ -61,12 +68,24 @@ class QATrainer:
             model_name, config=config
         )
 
-    def train(self, train_features: Dataset, val_features: Dataset) -> Trainer:
+    def train(
+        self,
+        train_features: Dataset,
+        val_features: Dataset,
+        val_features_with_offset: Dataset,
+        val_examples: list[dict],
+    ) -> Trainer:
         """Jalankan fine-tuning lengkap.
 
         Args:
             train_features: Dataset hasil :func:`prepare_train_features`.
             val_features: Dataset validasi dengan label (untuk eval_loss).
+            val_features_with_offset: Dataset validasi dari
+                :func:`prepare_validation_features` — menyimpan
+                ``example_id`` dan ``offset_mapping`` untuk postprocessing
+                EM/F1 saat ``compute_metrics`` dipanggil tiap epoch.
+            val_examples: List dict raw validation examples dengan key
+                ``id`` dan ``context`` untuk decode span prediksi.
 
         Returns:
             Objek ``Trainer`` setelah training selesai (berisi log history).
@@ -75,6 +94,10 @@ class QATrainer:
             TrainingError: Jika proses training gagal.
         """
         self._reset_checkpoints_dir()
+        compute_metrics = _make_compute_metrics(
+            val_features_with_offset=val_features_with_offset,
+            val_examples=val_examples,
+        )
         # warmup_ratio deprecated di transformers v5 — hitung warmup_steps
         # eksplisit dari estimasi total step.
         steps_per_epoch = math.ceil(len(train_features) / TRAIN_BATCH_SIZE)
@@ -91,8 +114,12 @@ class QATrainer:
             weight_decay=WEIGHT_DECAY,
             warmup_steps=warmup_steps,
             load_best_model_at_end=True,
-            metric_for_best_model="eval_loss",
-            greater_is_better=False,
+            # Pilih model terbaik berdasarkan F1 (bukan eval_loss).
+            # eval_loss dan EM/F1 tidak berkorelasi monoton pada dataset kecil —
+            # tanpa compute_metrics, epoch 2 (EM=0%) bisa terpilih karena
+            # loss-nya terendah.
+            metric_for_best_model="f1",
+            greater_is_better=True,
             seed=RANDOM_SEED,
             fp16=torch.cuda.is_available(),
             report_to=[],
@@ -103,6 +130,7 @@ class QATrainer:
             train_dataset=train_features,
             eval_dataset=val_features,
             processing_class=self.tokenizer,
+            compute_metrics=compute_metrics,
             callbacks=[EarlyStoppingCallback(early_stopping_patience=EARLY_STOPPING_PATIENCE)],
         )
 
@@ -170,6 +198,56 @@ class QATrainer:
             logger.warning("Menghapus checkpoint run sebelumnya di %s", CHECKPOINTS_DIR)
             shutil.rmtree(CHECKPOINTS_DIR)
         CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _make_compute_metrics(
+    val_features_with_offset: Dataset,
+    val_examples: list[dict],
+) -> Callable[[EvalPrediction], dict[str, float]]:
+    """Buat fungsi ``compute_metrics`` untuk HuggingFace Trainer.
+
+    Closure ini memegang referensi ke ``val_features_with_offset`` dan
+    ``val_examples`` yang dibutuhkan untuk postprocessing logit → teks span
+    → EM/F1. Trainer memanggil closure ini dengan ``EvalPrediction`` tiap
+    akhir epoch.
+
+    Args:
+        val_features_with_offset: Dataset dari :func:`prepare_validation_features`
+            yang masih menyimpan ``example_id`` dan ``offset_mapping``.
+        val_examples: List dict raw examples dengan key ``id`` dan ``context``.
+
+    Returns:
+        Callable ``(EvalPrediction) → {"exact_match": float, "f1": float}``.
+    """
+    feature_dicts = [
+        {"example_id": ex_id, "offset_mapping": offsets}
+        for ex_id, offsets in zip(
+            val_features_with_offset["example_id"],
+            val_features_with_offset["offset_mapping"],
+        )
+    ]
+
+    def compute_metrics(eval_pred: EvalPrediction) -> dict[str, float]:
+        """Postprocess logits menjadi EM/F1 untuk pemilihan model terbaik."""
+        start_logits: np.ndarray
+        end_logits: np.ndarray
+        start_logits, end_logits = eval_pred.predictions
+        predictions = postprocess_qa_predictions(
+            examples=val_examples,
+            features=feature_dicts,
+            start_logits=start_logits,
+            end_logits=end_logits,
+        )
+        references = {ex["id"]: ex["answers"]["text"][0] for ex in val_examples}
+        metrics = compute_em_f1(predictions, references)
+        logger.info(
+            "compute_metrics: EM=%.2f F1=%.2f",
+            metrics["exact_match"],
+            metrics["f1"],
+        )
+        return metrics
+
+    return compute_metrics
 
 
 def checkpoint_dirs() -> list[Path]:
